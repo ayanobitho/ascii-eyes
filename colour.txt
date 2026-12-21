@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Eyes</title>
+<style>
+  body { margin:0; height:100vh; height:100dvh; display:flex; align-items:center; justify-content:center;
+         background:#05070e; color:#ffe4b4; font-family:Consolas,monospace; overflow:hidden; }
+  #gate { text-align:center; padding:20px; }
+  input, button { font:18px Consolas,monospace; padding:10px; margin:5px; border-radius:6px; border:1px solid #ffe4b4; }
+  input { background:transparent; color:inherit; }
+  button { background:#ffe4b4; color:#05070e; cursor:pointer; }
+  canvas { display:none; }
+</style>
+</head>
+<body>
+<form id="gate">
+  <h2>Enter password</h2>
+  <input id="pw" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+  <button id="go">Open</button>
+  <p id="msg"></p>
+</form>
+<canvas id="screen"></canvas>
+
+<script>
+const SPEED = 0.4;
+const $ = id => document.getElementById(id);
+const video = document.createElement("video");
+video.muted = true; video.loop = true; video.playsInline = true;
+
+async function decrypt(password) {
+  const res = await fetch("video.enc");
+  if (!res.ok) throw new Error("missing");
+  const buf = await res.arrayBuffer();
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name:"PBKDF2", salt:buf.slice(0,16), iterations:600000, hash:"SHA-256" },
+    base, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
+  return crypto.subtle.decrypt({ name:"AES-GCM", iv:buf.slice(16,28) }, key, buf.slice(28));
+}
+
+$("gate").onsubmit = async e => {
+  e.preventDefault();
+  $("go").disabled = true;
+  $("msg").textContent = "Checking...";
+  try {
+    const data = await decrypt($("pw").value);
+    video.src = URL.createObjectURL(new Blob([data], { type:"video/mp4" }));
+    await video.play();
+    video.playbackRate = SPEED;
+    $("gate").style.display = "none";
+    $("screen").style.display = "block";
+    draw();
+  } catch (err) {
+    $("msg").textContent = err.name === "OperationError" ? "Wrong password!"
+      : err.message === "missing" ? "video.enc not found" : "Could not play the video";
+    $("go").disabled = false;
+  }
+};
+
+// Detail settings: more COLS = finer picture
+const DETAIL = 220, CW = 6, CH = 8;
+const make = () => document.createElement("canvas");
+const small = make(), mask = make(), probe = make();
+const sctx = small.getContext("2d");
+const pctx = probe.getContext("2d", { willReadFrequently:true });
+const ctx = $("screen").getContext("2d");
+let box = null;
+
+// Grow a box around everything that is not black
+function findBox() {
+  const W = 160, H = Math.round(W * video.videoHeight / video.videoWidth);
+  probe.width = W; probe.height = H;
+  pctx.drawImage(video, 0, 0, W, H);
+  const p = pctx.getImageData(0, 0, W, H).data;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = (y * W + x) * 4;
+    if (Math.max(p[i], p[i+1], p[i+2]) < 30) continue;
+    box = box || [1, 1, 0, 0];
+    box = [Math.min(box[0], x/W), Math.min(box[1], y/H), Math.max(box[2], (x+1)/W), Math.max(box[3], (y+1)/H)];
+  }
+}
+
+// Draw the grid of characters once, as a stencil
+function buildMask(cols, rows) {
+  const c = $("screen");
+  c.width = mask.width = cols * CW;
+  c.height = mask.height = rows * CH;
+  small.width = cols; small.height = rows;
+  const m = mask.getContext("2d");
+  m.font = "bold 9px Consolas, monospace";
+  m.textBaseline = "top";
+  const set = "08@#&$%B";
+  for (let y = 0; y < rows; y++)
+    for (let x = 0; x < cols; x++)
+      m.fillText(set[(x * 7 + y * 13) % set.length], x * CW, y * CH);
+}
+
+let last = -1;
+function draw() {
+  requestAnimationFrame(draw);
+  if (video.currentTime === last) return;
+  last = video.currentTime;
+  findBox();
+  const [x0, y0, x1, y1] = box || [0, 0, 1, 1];
+  const sx = x0 * video.videoWidth, sy = y0 * video.videoHeight;
+  const sw = (x1 - x0) * video.videoWidth, sh = (y1 - y0) * video.videoHeight;
+  // tall videos get fewer columns so the grid stays a sensible size
+  const cols = Math.round(Math.min(DETAIL, 150 * sw / sh * CH / CW));
+  const rows = Math.max(1, Math.round(cols * CW * sh / (sw * CH)));
+  const c = $("screen");
+  if (c.width !== cols * CW || c.height !== rows * CH) buildMask(cols, rows);
+  const scale = Math.min(innerWidth / c.width, innerHeight / c.height);
+  c.style.width = c.width * scale + "px";
+  c.style.height = c.height * scale + "px";
+
+  sctx.filter = "brightness(1.15) saturate(0.8) contrast(1.05)";
+  sctx.drawImage(video, sx, sy, sw, sh, 0, 0, cols, rows);
+  ctx.imageSmoothingEnabled = false;
+  ctx.globalCompositeOperation = "copy";
+  ctx.drawImage(mask, 0, 0);
+  ctx.globalCompositeOperation = "source-in";       // colour the characters
+  ctx.drawImage(small, 0, 0, c.width, c.height);
+  ctx.globalCompositeOperation = "destination-over"; // soft colour behind them
+  ctx.globalAlpha = 0.35;
+  ctx.drawImage(small, 0, 0, c.width, c.height);
+  ctx.globalAlpha = 1;
+}
+</script>
+</body>
+</html>

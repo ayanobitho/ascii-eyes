@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Eyes</title>
+<style>
+  body { margin:0; height:100vh; height:100dvh; display:flex; align-items:center; justify-content:center;
+         background:#05070e; color:#ffe4b4; font-family:Consolas,monospace; overflow:hidden; }
+  #gate { text-align:center; padding:20px; }
+  input, button { font:18px Consolas,monospace; padding:10px; margin:5px; border-radius:6px; border:1px solid #ffe4b4; }
+  input { background:transparent; color:inherit; }
+  button { background:#ffe4b4; color:#05070e; cursor:pointer; }
+  canvas { display:none; }
+  #gate { position:relative; z-index:10; }
+  .photo { position:fixed; --w:clamp(55px,18vmin,150px); width:var(--w); height:calc(var(--w) * 1.25); object-fit:cover; border-radius:14px; cursor:grab; touch-action:none;
+           user-select:none; box-shadow:0 20px 40px #000c; transition:transform .15s, box-shadow .15s; }
+  .photo:active { cursor:grabbing; box-shadow:0 35px 60px #000; }
+  *, *::before { box-sizing:border-box; }
+  #gate { width:min(92vw,420px); background:#05070ed9; border-radius:14px; }
+  h2 { font-size:clamp(18px,5vw,26px); }
+  input { width:100%; margin:5px 0; }
+  #viewer { position:fixed; inset:0; z-index:20; display:none; background:#000e; cursor:zoom-out; }
+  #viewer img { width:100%; height:100%; object-fit:contain; padding:12px; }
+</style>
+</head>
+<body>
+<form id="gate">
+  <h2>The first nickname i gave u</h2>
+  <input id="pw" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+  <button id="go">Open</button>
+  <p id="msg"></p>
+</form>
+<canvas id="screen"></canvas>
+
+<div id="viewer"><img alt=""></div>
+
+<script>
+const SPEED = 0.4;
+const PHOTO_PASSWORD = "sosan"; // same password you used in encrypt_photos.py
+const $ = id => document.getElementById(id);
+const video = document.createElement("video");
+video.muted = true; video.loop = true; video.playsInline = true;
+
+// Downloads an encrypted file and decrypts it. File layout: salt (16) + iv (12) + ciphertext.
+async function decryptFile(url, password) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("missing");
+  const buf = await res.arrayBuffer();
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name:"PBKDF2", salt:buf.slice(0,16), iterations:600000, hash:"SHA-256" },
+    base, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
+  return crypto.subtle.decrypt({ name:"AES-GCM", iv:buf.slice(16,28) }, key, buf.slice(28));
+}
+
+$("gate").onsubmit = async e => {
+  e.preventDefault();
+  $("go").disabled = true;
+  $("msg").textContent = "Checking...";
+  try {
+    const data = await decryptFile("video.enc", $("pw").value);
+    video.src = URL.createObjectURL(new Blob([data], { type:"video/mp4" }));
+    await video.play();
+    video.playbackRate = SPEED;
+    $("gate").style.display = "none";
+    document.querySelectorAll(".photo").forEach(p => p.remove());
+    $("screen").style.display = "block";
+    draw();
+  } catch (err) {
+    $("msg").textContent = err.name === "OperationError" ? "Wrong password!"
+      : err.message === "missing" ? "video.enc not found" : "Could not play the video";
+    $("go").disabled = false;
+  }
+};
+
+const COLS = 160, CHARS = " .:-=+*#%@";
+const small = document.createElement("canvas");
+const sctx = small.getContext("2d", { willReadFrequently:true });
+const ctx = $("screen").getContext("2d");
+
+function draw() {
+  const ratio = video.videoHeight / video.videoWidth;
+  const rows = Math.max(1, Math.round(COLS * ratio * 0.6));
+  const c = $("screen"), w = COLS * 6, h = rows * 10;
+  if (c.width !== w || c.height !== h) {
+    c.width = w; c.height = h; small.width = COLS; small.height = rows;
+  }
+  const scale = Math.min(innerWidth / w, innerHeight / h);
+  c.style.width = w * scale + "px";
+  c.style.height = h * scale + "px";
+
+  sctx.drawImage(video, 0, 0, COLS, rows);
+  const p = sctx.getImageData(0, 0, COLS, rows).data;
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = "bold 10px Consolas, monospace";
+  ctx.textBaseline = "top";
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const i = (y * COLS + x) * 4, r = p[i], g = p[i+1], b = p[i+2];
+      const light = (0.299*r + 0.587*g + 0.114*b) / 255;
+      const ch = CHARS[Math.round(Math.pow(light, 1.2) * (CHARS.length - 1))];
+      if (ch === " ") continue;
+      ctx.fillStyle = `rgb(${r*1.3+30},${g*1.3+30},${b*1.3+30})`;
+      ctx.fillText(ch, x * 6, y * 10);
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+// ===== Movable 3D photos: encrypted files go here =====
+const PHOTOS = Array.from({length:12}, (_, i) => `photo${i+1}.enc`);
+// one random spot in each cell of a 4 x 3 grid, so they cover the whole screen
+const SPOTS = PHOTOS.map((_, i) => [(i % 4 + Math.random()) / 4, (Math.floor(i / 4) + Math.random()) / 3])
+  .sort(() => Math.random() - .5);
+// positions are fractions of the free space, so they adjust to any screen size
+const place = (img, fx, fy) => {
+  img.style.left = `calc((100% - var(--w)) * ${fx})`;
+  img.style.top = `calc((100% - var(--w) * 1.25) * ${fy})`;
+};
+
+const viewer = document.getElementById("viewer");
+viewer.onclick = () => viewer.style.display = "none";
+
+PHOTOS.forEach((file, n) => {
+  const img = new Image();
+  img.className = "photo"; img.draggable = false; img.alt = "";
+  place(img, ...SPOTS[n]);
+  document.body.appendChild(img);
+
+  // decrypt the photo in the browser, then show it
+  decryptFile(file, PHOTO_PASSWORD)
+    .then(data => { img.src = URL.createObjectURL(new Blob([data], { type:"image/jpeg" })); })
+    .catch(() => img.remove());
+
+  let drag = null, start = [0, 0], lastTap = 0;
+  const tilt = (rx, ry, size) =>
+    img.style.transform = `perspective(700px) rotateX(${rx}deg) rotateY(${ry}deg) scale(${size})`;
+  img.onpointerdown = e => {
+    start = [e.clientX, e.clientY];
+    drag = [e.clientX - img.offsetLeft, e.clientY - img.offsetTop];
+    img.setPointerCapture(e.pointerId);
+    img.style.zIndex = 5;
+  };
+  img.onpointermove = e => {
+    if (drag) {
+      const x = Math.min(Math.max(e.clientX - drag[0], 0), innerWidth - img.offsetWidth);
+      const y = Math.min(Math.max(e.clientY - drag[1], 0), innerHeight - img.offsetHeight);
+      place(img, x / (innerWidth - img.offsetWidth), y / (innerHeight - img.offsetHeight));
+    }
+    const r = img.getBoundingClientRect();
+    const dx = (e.clientX - r.left) / r.width - .5, dy = (e.clientY - r.top) / r.height - .5;
+    tilt(-dy * 35, dx * 35, drag ? 1.1 : 1.05);
+  };
+  img.addEventListener("pointerup", e => {
+    // a tap is a press that did not move; two quick taps open the photo
+    if (Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 10) return;
+    if (e.timeStamp - lastTap < 350) {
+      viewer.firstElementChild.src = img.src;
+      // wait a moment so the second tap does not close it again
+      setTimeout(() => viewer.style.display = "block", 50);
+      lastTap = 0;
+    } else lastTap = e.timeStamp;
+  });
+  img.onpointerup = img.onpointercancel = () => { drag = null; img.style.zIndex = ""; tilt(0, 0, 1); };
+  img.onpointerleave = () => { if (!drag) tilt(0, 0, 1); };
+});
+</script>
+</body>
+</html>
